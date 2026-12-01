@@ -1,7 +1,8 @@
 """TransforPDF - converte todas as imagens de uma pasta em PDF com um clique.
 
-Cada imagem gera um PDF com o mesmo nome (foto.jpg -> foto.pdf).
-Imagens que já possuem o PDF correspondente são ignoradas.
+Cada imagem gera um PDF com o mesmo nome (foto.jpg -> foto.pdf) e, depois que o
+PDF é gerado e validado, a imagem original vai para a Lixeira do Windows.
+Imagens que já possuem o PDF correspondente são ignoradas (não são tocadas).
 """
 
 from __future__ import annotations
@@ -16,6 +17,7 @@ from tkinter import BooleanVar, StringVar, Tk, filedialog, messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from PIL import Image, ImageOps, ImageSequence
+from send2trash import send2trash
 
 APP_NAME = "TransforPDF"
 EXTENSOES = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp", ".jfif"}
@@ -25,6 +27,7 @@ EXTENSOES = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp", 
 class Resultado:
     convertidos: int = 0
     ignorados: int = 0
+    excluidos: int = 0
     erros: int = 0
 
 
@@ -58,7 +61,14 @@ def converter_imagem(origem: Path, destino: Path) -> None:
             temporario.unlink()
 
 
-def converter_pasta(pasta: Path, recursivo: bool, log) -> Resultado:
+def pdf_valido(caminho: Path) -> bool:
+    if not caminho.is_file() or caminho.stat().st_size < 100:
+        return False
+    with open(caminho, "rb") as f:
+        return f.read(5) == b"%PDF-"
+
+
+def converter_pasta(pasta: Path, recursivo: bool, log, excluir: bool = True) -> Resultado:
     resultado = Resultado()
     imagens = listar_imagens(pasta, recursivo)
     if not imagens:
@@ -74,11 +84,24 @@ def converter_pasta(pasta: Path, recursivo: bool, log) -> Resultado:
             continue
         try:
             converter_imagem(imagem, destino)
-            resultado.convertidos += 1
-            log(f"[ok] {nome} -> {destino.name}")
         except Exception as exc:  # noqa: BLE001 - registra e segue para a próxima
             resultado.erros += 1
             log(f"[erro] {nome}: {exc}")
+            continue
+        if not pdf_valido(destino):
+            resultado.erros += 1
+            log(f"[erro] {nome}: PDF gerado inválido, imagem mantida")
+            continue
+        resultado.convertidos += 1
+        if not excluir:
+            log(f"[ok] {nome} -> {destino.name}")
+            continue
+        try:
+            send2trash(str(imagem))
+            resultado.excluidos += 1
+            log(f"[ok] {nome} -> {destino.name} (imagem enviada para a Lixeira)")
+        except Exception as exc:  # noqa: BLE001
+            log(f"[aviso] {nome} -> {destino.name}, mas não foi possível excluir a imagem: {exc}")
     return resultado
 
 
@@ -87,7 +110,8 @@ class App:
         self.root = root
         self.fila: queue.Queue[str | Resultado] = queue.Queue()
         self.pasta = StringVar()
-        self.recursivo = BooleanVar(value=False)
+        self.recursivo = BooleanVar(value=True)
+        self.excluir = BooleanVar(value=True)
 
         root.title(APP_NAME)
         root.geometry("680x460")
@@ -102,7 +126,10 @@ class App:
         ttk.Entry(linha, textvariable=self.pasta).pack(side="left", fill="x", expand=True, padx=6)
         ttk.Button(linha, text="Selecionar...", command=self.selecionar).pack(side="left")
 
-        ttk.Checkbutton(frame, text="Incluir subpastas", variable=self.recursivo).pack(anchor="w", pady=(8, 0))
+        ttk.Checkbutton(frame, text="Incluir subpastas (todos os níveis)", variable=self.recursivo).pack(anchor="w", pady=(8, 0))
+        ttk.Checkbutton(
+            frame, text="Excluir as imagens após converter (vão para a Lixeira)", variable=self.excluir
+        ).pack(anchor="w")
 
         self.botao = ttk.Button(frame, text="Converter tudo para PDF", command=self.iniciar)
         self.botao.pack(fill="x", pady=10, ipady=6)
@@ -130,6 +157,13 @@ class App:
         if not self.pasta.get().strip() or not pasta.is_dir():
             messagebox.showwarning(APP_NAME, "Selecione uma pasta válida.")
             return
+        excluir = self.excluir.get()
+        if excluir and not messagebox.askyesno(
+            APP_NAME,
+            f"Converter as imagens de:\n{pasta}\n\n"
+            "As imagens convertidas serão enviadas para a Lixeira. Continuar?",
+        ):
+            return
         self.botao.config(state="disabled")
         self.progresso.start(12)
         self.log_box.config(state="normal")
@@ -138,7 +172,7 @@ class App:
         self.status.config(text="Convertendo...")
         recursivo = self.recursivo.get()
         threading.Thread(
-            target=lambda: self.fila.put(converter_pasta(pasta, recursivo, self.log)), daemon=True
+            target=lambda: self.fila.put(converter_pasta(pasta, recursivo, self.log, excluir)), daemon=True
         ).start()
         self.root.after(100, self.processar_fila)
 
@@ -157,13 +191,16 @@ class App:
     def finalizar(self, r: Resultado) -> None:
         self.progresso.stop()
         self.botao.config(state="normal")
-        texto = f"Concluído: {r.convertidos} convertido(s), {r.ignorados} ignorado(s), {r.erros} erro(s)."
+        texto = (
+            f"Concluído: {r.convertidos} convertido(s), {r.excluidos} imagem(ns) na Lixeira, "
+            f"{r.ignorados} ignorado(s), {r.erros} erro(s)."
+        )
         self.status.config(text=texto)
         messagebox.showinfo(APP_NAME, texto)
 
 
 def main() -> None:
-    # Modo linha de comando: transforpdf.exe <pasta> [--recursivo]
+    # Modo linha de comando: transforpdf.exe <pasta> [--sem-subpastas] [--manter-imagens]
     if len(sys.argv) > 1:
         pasta = Path(sys.argv[1])
         if not pasta.is_dir():
@@ -171,8 +208,11 @@ def main() -> None:
             sys.exit(1)
         if sys.stdout is None:  # executável sem console (--windowed)
             sys.stdout = open(os.devnull, "w", encoding="utf-8")
-        r = converter_pasta(pasta, "--recursivo" in sys.argv, print)
-        print(f"Convertidos: {r.convertidos} | Ignorados: {r.ignorados} | Erros: {r.erros}")
+        r = converter_pasta(pasta, "--sem-subpastas" not in sys.argv, print, "--manter-imagens" not in sys.argv)
+        print(
+            f"Convertidos: {r.convertidos} | Na Lixeira: {r.excluidos} | "
+            f"Ignorados: {r.ignorados} | Erros: {r.erros}"
+        )
         sys.exit(1 if r.erros else 0)
     root = Tk()
     App(root)
